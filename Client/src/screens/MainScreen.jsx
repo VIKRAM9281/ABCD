@@ -1,0 +1,838 @@
+import { View, StatusBar } from 'react-native';
+import {
+  Alert,
+} from 'react-native';
+import { AppState } from 'react-native';
+import InCallManager from 'react-native-incall-manager';
+import { mediaDevices, RTCIceCandidate, RTCPeerConnection, RTCSessionDescription } from 'react-native-webrtc';
+import React, { useState, useContext, useEffect, useRef } from 'react';
+import { ThemeContext } from '../context/ThemeContext';
+import { styles, themeStyles } from '../../assets/styles/ThemeStyles';
+import themeColors from '../../assets/styles/Colors';
+import LinearGradient from 'react-native-linear-gradient';
+import StreamList from '../components/StreamList';
+import StreamRoom from '../components/StreamRoom';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { iceServers, preferVP8, requestPermissions, SendErrorTotheServer, showPermissionAlert, socket } from '../utils/constant';
+import chatimage from '../../assets/images/LS-2.jpg';
+
+import Apiclient from '../utils/Apiclient';
+import Loader from '../Loader/Loader';
+import { useAppContext } from '../context/AppContext';
+import DisconnectedPanel from '../modals/DisconnectedPanel';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+export const MainScreen = () => {
+  const { userData, userAddress, setIsInStreamRoom, isInStreamRoom, fetchProfileDetails } = useAppContext();
+  const [remoteStreams, setRemoteStreams] = useState([]);
+  const [localStream, setLocalStream] = useState(null);
+  const [isHost, setIsHost] = useState(false);
+  const localStreamRef = useRef(null);
+  const [isloading, setIsLoading] = useState(false);
+  const peersRef = useRef({});
+  const pendingCandidates = useRef({});
+  const insets = useSafeAreaInsets();
+  const [joined, setJoined] = useState(false);
+  const [roomchat, setRoomchat] = useState([]);
+  const [isMuted, setIsMuted] = useState({ HostControl: false, muted: false });
+  const [isFrontCamera, setIsFrontCamera] = useState(true);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [Streamupdated, setStreamupdated] = useState({ viewerCount: 0, LikeCount: 0 })
+  const [hasRequestedStream, setHasRequestedStream] = useState(false);
+  const [streamInfo, setStreamInfo] = useState(null);
+  const { theme } = useContext(ThemeContext);
+  const [isSocketConnected, setIsSocketConnected] = useState(false);
+  const [refreshlobby, setRefreshLobby] = useState(false); // For refreshing lobby
+  const [leaveroomrefresh, setLeaveRoomRefresh] = useState(false); // For refreshing after leaving room
+  const [streamrequestlist, setStreamRequestList] = useState([]); //{CustomID:23, Name: "viki",IsMuted:true,country:'india',city:'pune'}
+  const [streamGuest, setStreamGuest] = useState([]); // {CustomID:23, Name: "viki",IsMuted:true,country:'india',city:'pune'}
+  const [isuserstreaming, setIsUserStreaming] = useState(false); // Track if user is streaming
+  const [connectingpanel, setconnectingpanel] = useState(false)
+  const [streamerList, setStrimerList] = useState([])
+  const [streammsg, setStreamMsg] = useState(null);
+  const [currentStreamData, setCurrentStreamData] = useState({});
+  const [totalGiftValue, setTotalGiftValue] = useState(0);
+  const IsIdentify = useRef(false)
+  const IsVerified = useRef(false)
+  useEffect(() => {
+    setIsInStreamRoom(joined); // keep global value in sync
+    fetchProfileDetails();
+  }, [joined, isSocketConnected]);
+
+  useEffect(() => {
+    const handleAppStateChange = async (nextAppState) => {
+      const IsValid = isuserstreaming || isHost;
+
+      if (nextAppState === 'active') {
+        if (isStreaming && IsValid && socket.connected) {
+          socket.emit('stream-Resume', socket.id);
+          setTimeout(async () => {
+            try {
+              socket.emit('stream-negotiate');
+              setTimeout(() => {
+                HandleApprovedStream();
+              }, 1000);
+            } catch (err) {
+              SendErrorTotheServer(err, "handleAppStateChange");
+            }
+          }, 1000);
+        }
+      } else if (nextAppState === 'background' && isStreaming && IsValid) {
+        try {
+          if (localStreamRef.current) {
+            localStreamRef.current.getTracks().forEach(track => track.stop());
+            localStreamRef.current = null;
+            setLocalStream(null);
+            // Stop InCallManager
+            InCallManager.stop();
+          }
+          setRemoteStreams([])
+          peersRef.current = {};
+          for (const [userId, peer] of Object.entries(peersRef.current)) {
+            if (peersRef.current[userId]) {
+              peersRef.current[userId].close();
+              delete peersRef.current[userId]
+            }
+          }
+        } catch (err) {
+          SendErrorTotheServer(err, "handleAppStateChange")
+        }
+      }
+    };
+
+    const subscription = AppState.addEventListener('change', handleAppStateChange);
+
+    return () => {
+      subscription.remove();
+    };
+  }, [isStreaming, isHost, isuserstreaming, isFrontCamera, joined, setIsInStreamRoom]);
+
+  const connectSocket = () => {
+    socket.connect();
+    setIsSocketConnected(true); // Update connection status
+  };
+  const requestStreamPermission = async () => {
+    try {
+      if (!hasRequestedStream) {
+        const IsAccepted = await requestPermissions();
+        if (!IsAccepted) {
+          showPermissionAlert();
+          return;
+        }
+        const Address = userAddress ? { country: userAddress?.country, city: userAddress?.city, avatar: userData?.avatar, Gender: userData?.gender } : { country: 'India', city: 'Pune' }
+        socket.emit('requestStream', Address);
+        setHasRequestedStream(true);
+      }
+    } catch (error) {
+      SendErrorTotheServer(error, 'requestStreamPermission');
+    }
+  };
+  const HandleConnect = () => {
+    console.log('✅ Connected to Socket.IO server');
+    setconnectingpanel(false)
+    setIsSocketConnected(true); // Update connection status
+    if (!IsIdentify.current && userData && socket.connected) {
+      if (streamInfo) {
+        const roomID = streamInfo?.roomID.toString()
+        socket.emit('reconnectUser', userData?.userid, userData?.screenName, roomID, isHost, userData?.avatar, userData?.gender)
+        if (isuserstreaming) {
+          setTimeout(() => {
+            requestStreamPermission();
+          }, 1000);
+        }
+      }
+    }
+  }
+  const HandleClearOldInstance = () => {
+    localStreamRef.current = null;
+    setLocalStream(null);
+    setRemoteStreams([]);
+    Object.values(peersRef.current)?.forEach(peer => peer.close());
+    peersRef.current = {};
+    pendingCandidates.current = {};
+    setIsMuted({ HostControl: false, muted: false })
+    setHasRequestedStream(false)
+    setStreamRequestList([])
+    setIsUserStreaming(false)
+    setStreamGuest([])
+    setStreamMsg(null)
+  }
+  //Handle socket functions
+
+  const HandleJoined = async ({ users, IsHost, ChatMessages, IsReconnect }) => {
+    try {
+      // If no one else, you're host
+      setIsInStreamRoom(true)
+      if (users.length === 0 || IsHost) {
+        setJoined(true);
+        setIsLoading(false);
+        setIsHost(true);
+        await startLocalStream();
+      } else {
+        if (!IsReconnect) {
+          setIsLoading(true);
+        }
+        setTimeout(() => {
+          setJoined(true);
+          setIsLoading(false);
+        }, 2000);
+        setIsStreaming(true);
+      }
+
+      users.forEach(userId => {
+        if (!peersRef.current[userId]) {
+          const peer = createPeer(userId);
+          peersRef.current[userId] = peer;
+        }
+      });
+      if (ChatMessages) {
+        let chat = ChatMessages.map((item) => {
+          return { ...item, userProfile: item?.userProfile, userID: item?.id, TYPE: "PLAYERCHAT" }
+        })
+        setRoomchat(chat)
+      }
+    } catch (error) {
+      SendErrorTotheServer(error, 'HandleJoined');
+    }
+  }
+  const HandleStreamNotAvailable = () => {
+    Alert.alert('Stream Not Available', 'The host is not streaming at the moment. Please try again later.',
+      [{ text: 'OK' }]
+    );
+  }
+  const HandleNewUser = async (userId) => {
+    try {
+      if (!peersRef.current[userId]) {
+        const peer = createPeer(userId);
+        peersRef.current[userId] = peer;
+        //viewer count increment
+        const offer = await peer.createOffer();
+        await peer.setLocalDescription({ type: 'offer', sdp: preferVP8(offer.sdp) });
+        socket.emit('signal', { to: userId, data: peer.localDescription });
+      }
+    } catch (error) {
+      SendErrorTotheServer(error, 'HandleNewUser');
+    }
+  }
+  const HandleSignal = async ({ from, data }) => {
+    try {
+      let peer = peersRef.current[from];
+      if (!peer) {
+        peer = createPeer(from);
+        peersRef.current[from] = peer;
+      }
+
+      if (data.type === 'offer') {
+        await peer.setRemoteDescription(new RTCSessionDescription(data));
+        const answer = await peer.createAnswer();
+        await peer.setLocalDescription({ type: 'answer', sdp: preferVP8(answer.sdp) });
+        socket.emit('signal', { to: from, data: peer.localDescription });
+
+        (pendingCandidates.current[from] || []).forEach(c => peer.addIceCandidate(c));
+        pendingCandidates.current[from] = [];
+      } else if (data.type === 'answer') {
+        if (!peer.remoteDescription) {
+          await peer.setRemoteDescription(new RTCSessionDescription(data));
+          (pendingCandidates.current[from] || []).forEach(c => peer.addIceCandidate(c));
+          pendingCandidates.current[from] = [];
+        }
+      } else if (data.candidate) {
+        const candidate = new RTCIceCandidate(data.candidate);
+        if (peer.remoteDescription?.type) {
+          await peer.addIceCandidate(candidate);
+        } else {
+          (pendingCandidates.current[from] = pendingCandidates.current[from] || []).push(candidate);
+        }
+      }
+    } catch (error) {
+      socket.emit('Clientlogs', error)
+      SendErrorTotheServer(error, 'HandleSignal');
+    }
+  }
+  const HandleNewMessage = ({ userName, message, id, userProfile, Gender }) => {
+    try {
+      let own = userName
+      if (userName === userData?.screenName) {
+        own = "You"
+      }
+      const data = { userID: id, userProfile: userProfile, Gender: Gender, userName: own, message: message, TYPE: "PLAYERCHAT" }
+      setRoomchat(prev => [...prev, data]);
+    } catch (error) {
+      SendErrorTotheServer(error, 'HandleNewMessage');
+    }
+  }
+  const HandleStreamRequest = (streamrequsts) => {
+    try {
+      setStreamRequestList(streamrequsts);
+    } catch (error) {
+      SendErrorTotheServer(error, 'HandleStreamRequest');
+    }
+  }
+
+  const HandleApprovedStream = async () => {
+    try {
+      await startLocalStream();
+      // Add tracks to existing peer connections
+      for (const userId in peersRef.current) {
+        const peer = peersRef.current[userId];
+        localStreamRef.current.getTracks().forEach(track =>
+          peer.addTrack(track, localStreamRef.current)
+        );
+        // Renegotiate by sending a new offer
+        const offer = await peer.createOffer();
+        await peer.setLocalDescription({ type: 'offer', sdp: preferVP8(offer.sdp) });
+
+        socket.emit('signal', { to: userId, data: peer.localDescription });
+        setIsUserStreaming(true); // Set user as streaming
+      }
+    } catch (error) {
+      SendErrorTotheServer(error, 'HandleApprovedStream');
+    }
+  }
+  const HandleStreamReject = (Name) => {
+    setHasRequestedStream(false);
+    setStreamMsg(`${Name} has rejected your stream request.`);
+  }
+  const HandlereconnectWithNewPeer = async ({ socketId }) => {
+    // Only run if I'm host OR viewer and it's not my own socket
+    if (socket.id !== socketId && localStreamRef.current) {
+
+      const peer = createPeer(socketId);
+      peersRef.current[socketId] = peer;
+
+      localStreamRef.current.getTracks().forEach(track => {
+        peer.addTrack(track, localStreamRef.current);
+      });
+
+      const offer = await peer.createOffer();
+      await peer.setLocalDescription({ type: 'offer', sdp: preferVP8(offer.sdp) });
+
+      socket.emit('signal', { to: socketId, data: peer.localDescription });
+    }
+  }
+  const HandleGetListStreamers = (streamers) => {
+    setStreamGuest(streamers);
+  }
+  const HandleUserLeft = (socketId, userinfo) => {
+    try {
+      if (userinfo) {
+        HandleUserLeftStream(userinfo)
+      }
+      if (peersRef.current[socketId]) {
+        peersRef.current[socketId].close();
+        delete peersRef.current[socketId];
+        setRemoteStreams(prev => prev.filter(s => s.id !== socketId));
+      }
+    } catch (error) {
+      SendErrorTotheServer(error, 'HandleUserLeft');
+    }
+  }
+  const HandleHostLeft = () => {
+    try {
+      Alert.alert('Host Left', 'The host has left the Stream. You will be disconnected.', [{ text: 'OK' }]);
+      // Stop local stream if exists
+      setRoomchat([])
+      setHasRequestedStream(false);
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach(track => track.stop());
+        localStreamRef.current = null;
+        setLocalStream(null);
+      }
+      // clear peer connections
+      Object.values(peersRef.current).forEach(peer => peer.close());
+      peersRef.current = {};
+      // clear pending candidates
+      pendingCandidates.current = {};
+      // Reset state
+      setRemoteStreams([]);
+      setStreamupdated({ viewerCount: 0, LikeCount: 0 });
+      setJoined(false);
+      setIsHost(false);
+      setStreamInfo(null)
+    } catch (error) {
+      SendErrorTotheServer(error, 'HandleHostLeft');
+    }
+  }
+  const HandleRoomInfo = (info) => {
+    setStreamupdated({ viewerCount: info?.viewerCount, LikeCount: info?.LikeCount, TotalViewerCount: info?.TotalViewerCount })
+  }
+  const HandleNewStream = () => {
+    setRefreshLobby(!refreshlobby); // Toggle refresh state
+  }
+  const HandleLeaveStream = () => {
+    setLeaveRoomRefresh(!leaveroomrefresh); // Toggle leave room refresh state
+  }
+  const HandleRoomFull = (msg) => {
+    Alert.alert('Room Full', msg, [{ text: 'OK' }]);
+  }
+  const stopLocalStream = () => {
+    try {
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach(track => track.stop());
+        localStreamRef.current = null;
+        setLocalStream(null);
+        setHasRequestedStream(false);
+        setIsUserStreaming(false); // Reset user streaming status
+      }
+      // setRemoteStreams([])
+      peersRef.current = {};
+      for (const [userId, peer] of Object.entries(peersRef.current)) {
+        if (peersRef.current[userId]) {
+          peersRef.current[userId].close();
+          delete peersRef.current[userId]
+        }
+      }
+      socket.emit('stream-negotiate')
+
+    } catch (error) {
+      SendErrorTotheServer(error, 'stopLocalStream');
+    }
+  }
+  const HandleHostAction = ({ action }) => {
+    try {
+      if (!localStreamRef.current) return;
+
+      if (action === 'mute') {
+        localStreamRef.current.getAudioTracks().forEach(track => (track.enabled = false));
+        setIsMuted({ HostControl: true, muted: true });
+      } else if (action === 'unmute') {
+        localStreamRef.current.getAudioTracks().forEach(track => (track.enabled = true));
+        setIsMuted({ HostControl: false, muted: false });
+      } else if (action === 'stop-stream') {
+        setIsMuted({ HostControl: false, muted: false });
+        setStreamMsg("Your stream Stopped By Host")
+        stopLocalStream();
+      }
+    } catch (error) {
+      SendErrorTotheServer(error, 'HandleHostAction');
+    }
+  };
+  const HandleUserStreamStoped = (userId) => {
+    try {
+      if (socket.id !== userId) {
+        if (peersRef.current[userId]) {
+          peersRef.current[userId].close();
+          delete peersRef.current[userId];
+          setRemoteStreams(prev => prev.filter(s => s.id !== userId));
+        } else {
+          SendErrorTotheServer(`No peer connection found for ${userId}`, 'HandleUserStreamStoped');
+        }
+      } else {
+        setRemoteStreams(prev => prev.filter(s => s.id !== userId));
+      }
+    } catch (error) {
+      SendErrorTotheServer(error, 'HandleUserStreamStoped');
+    }
+  }
+  const HandleStreamList = (list) => {
+    setStrimerList(list)
+  }
+  const HandlenewUserJoined = (userinfo) => {
+    const data = { id: userinfo?.customid || 1, userProfile: userinfo?.avatar, Gender: userinfo?.Gender, userID: userinfo?.customid, userName: `${userinfo?.Name} joined`, message: '', TYPE: "USERJOINED" }
+    setRoomchat(prev => [...prev, data]);
+  }
+  const HandleUserLeftStream = (userinfo) => {
+    if (userinfo) {
+      const data = { id: userinfo?.customid || 1, userProfile: userinfo?.avatar, Gender: userinfo?.Gender, userID: userinfo?.customid, userName: `${userinfo?.Name} left`, message: '', TYPE: "USERLEFT" }
+      setRoomchat(prev => [...prev, data]);
+    }
+  }
+  const HandleTotalGiftValue = (totalValue) => {
+    setTotalGiftValue(totalValue)
+  }
+  const HandleDisconnected = () => {
+    IsVerified.current = false;
+    console.log('❌ Disconnected from socket server');
+    setIsSocketConnected(false)
+    setconnectingpanel(true)
+    setHasRequestedStream(false)
+    IsIdentify.current = false; // Reset identify flag
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach(track => track.stop());
+      localStreamRef.current = null;
+      setLocalStream(null);
+    }
+    setRemoteStreams([])
+    if (peersRef.current) {
+      // clear peer connections
+      Object.values(peersRef.current).forEach(peer => peer.close());
+      peersRef.current = {};
+      // clear pending candidates
+      pendingCandidates.current = {};
+    }
+  }
+  const HandleStopStream = (streamlist) => {
+
+    streamlist.forEach((userId) => {
+      if (peersRef.current[userId]) {
+        peersRef.current[userId].close();
+        delete peersRef.current[userId];
+        setRemoteStreams(prev => prev.filter(s => s.id !== userId));
+      }
+    })
+
+    streamlist.forEach(userId => {
+      if (!peersRef.current[userId]) {
+        const peer = createPeer(userId);
+        peersRef.current[userId] = peer;
+      }
+    });
+  }
+
+  useEffect(() => {
+    HandleConnect()
+  }, [])
+
+  useEffect(() => {
+    if (!IsVerified.current) {
+      // Check if user is verified
+      if (userData?.userid && socket.connected) {
+        socket.emit('identity', userData?.userid, userData?.screenName, userData?.avatar, userData?.gender);
+        IsVerified.current = true; // Set verified flag to true
+      } else {
+        IsVerified.current = false;
+      }
+    }
+  }, [IsVerified, socket.connected, userData])
+
+
+
+  useEffect(() => {
+    // Handles socket events
+    if (isSocketConnected) {
+      socket.on('connect', HandleConnect);
+      socket.on('joined', HandleJoined);
+      socket.on('StreamNotAvailable', HandleStreamNotAvailable)
+      socket.on('newUser', HandleNewUser);
+      socket.on('signal', HandleSignal);
+      socket.on('new-message', HandleNewMessage)
+      socket.on('streamRequest', HandleStreamRequest);
+      socket.on('streamApproved', HandleApprovedStream);
+      socket.on('streamRejected', HandleStreamReject)
+      socket.on('reconnectWithNewPeer', HandlereconnectWithNewPeer);
+      socket.on('approvedStreamers', HandleGetListStreamers);
+      socket.on('host-action', HandleHostAction);
+      socket.on('User-streamStopped', HandleUserStreamStoped)
+      socket.on('userLeft', HandleUserLeft);
+      socket.on('Hostleft', HandleHostLeft)
+      socket.on('roomInfo', HandleRoomInfo)
+      socket.on('new_stream', HandleNewStream)
+      socket.on('Close_stream', HandleLeaveStream)
+      socket.on('roomFull', HandleRoomFull)
+      socket.on('disconnect', HandleDisconnected);
+      socket.on('Stop-Stream', HandleStopStream)
+      socket.on('Host-Disconnected', HandleUserLeft)
+      socket.on('stream-Resume', HandleUserStreamStoped)
+      socket.on('streamer-List', HandleStreamList)
+      socket.on('newuser-joined', HandlenewUserJoined)
+      socket.on('user-leftStream', HandleUserLeftStream)
+      socket.on('Total-GiftValue', HandleTotalGiftValue)
+    }
+
+    return () => {
+      if (isSocketConnected) {
+        // Cleanup socket listeners
+        socket.off('connect', HandleConnect);
+        socket.off('joined', HandleJoined);
+        socket.off('StreamNotAvailable', HandleStreamNotAvailable)
+        socket.off('newUser', HandleNewUser);
+        socket.off('signal', HandleSignal);
+        socket.off('new-message', HandleNewMessage);
+        socket.off('streamRequest', HandleStreamRequest);
+        socket.off('streamApproved', HandleApprovedStream);
+        socket.off('streamRejected', HandleStreamReject)
+        socket.off('reconnectWithNewPeer', HandlereconnectWithNewPeer);
+        socket.off('approvedStreamers', HandleGetListStreamers);
+        socket.off('host-action', HandleHostAction);
+        socket.off('User-streamStopped', HandleUserStreamStoped)
+        socket.off('userLeft', HandleUserLeft);
+        socket.off('Hostleft', HandleHostLeft)
+        socket.off('roomInfo', HandleRoomInfo)
+        socket.off('new_stream', HandleNewStream)
+        socket.off('Close_stream', HandleLeaveStream)
+        socket.off('roomFull', HandleRoomFull)
+        socket.off('disconnect', HandleDisconnected);
+        socket.off('Stop-Stream', HandleStopStream)
+        socket.off('Host-Disconnected', HandleUserLeft)
+        socket.off('stream-Resume', HandleUserStreamStoped)
+        socket.off('streamer-List', HandleStreamList)
+        socket.off('newuser-joined', HandlenewUserJoined)
+        socket.off('Total-GiftValue', HandleTotalGiftValue)
+      }
+    }
+  }, [isHost, isSocketConnected]);
+
+  useEffect(() => {
+    // Connect to socket server when component mounts
+    if (!isSocketConnected) {
+      connectSocket();
+    }
+
+  }, [isSocketConnected]);
+  const createPeer = (socketId) => {
+    try {
+      const peer = new RTCPeerConnection(iceServers);
+
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach(track =>
+          peer.addTrack(track, localStreamRef.current)
+        );
+      }
+      peer.ontrack = (event) => {
+        const stream = event.streams[0];
+        if (!stream || !stream.getVideoTracks().length) return;
+        setRemoteStreams(prev => {
+          const exists = prev.some(s => s.id === socketId);
+          if (exists) {
+            return prev.map(s => s.id === socketId ? { ...s, stream } : s);
+          }
+          // add the audio level
+          return [...prev, { id: socketId, stream, isSpeaking: false }];
+        });
+        // Route audio to speaker because it's a video call
+        InCallManager.start({ media: 'video', auto: true });
+        InCallManager.setForceSpeakerphoneOn(true);
+      };
+
+      peer.onicecandidate = (event) => {
+        if (event.candidate) {
+          socket.emit('signal', { to: socketId, data: { candidate: event.candidate } });
+        }
+      };
+      // ---- AUDIO LEVEL DETECTION ----
+      setInterval(async () => {
+        const receivers = peer.getReceivers();
+        const audioReceiver = receivers.find(r => r.track && r.track.kind === 'audio');
+        if (audioReceiver) {
+          const stats = await audioReceiver.getStats();
+          stats.forEach(report => {
+            // check inbound-rtp for audio
+            if (report.type === 'inbound-rtp' && (report.mediaType === 'audio' || report.kind === 'audio')) {
+              let audioLevel = report.audioLevel;
+              // if audioLevel is undefined, calculate manually (Chrome-like)
+              if (audioLevel === undefined && report.totalAudioEnergy && report.totalSamplesDuration) {
+                audioLevel = Math.sqrt(report.totalAudioEnergy / report.totalSamplesDuration);
+              }
+
+              audioLevel = audioLevel || 0;
+              const isSpeaking = audioLevel > 0.05; // threshold
+              setRemoteStreams(prev => prev.map(s =>
+                s.id === socketId ? { ...s, audioLevel, isSpeaking } : s
+              ));
+            }
+          });
+        }
+      }, 200);
+
+
+      return peer;
+    } catch (error) {
+      SendErrorTotheServer(error, 'createPeer');
+    }
+  };
+
+  const joinRoom = (roomID, RoomInfo) => {
+    try {
+      HandleClearOldInstance()
+      if (!userData) return
+      if (RoomInfo?.isLive === 0) {
+        Alert.alert('Stream Not Available', 'The host is not streaming at the moment. Please try again later.',
+          [{ text: 'OK' }]
+        );
+        return;
+      }
+      setStreamInfo(RoomInfo);
+      const Address = userAddress ? { country: userAddress?.country, city: userAddress?.city } : { country: 'India', city: 'Pune' }
+      socket.emit('joinRoom', false, roomID, userData?.userid, userData?.screenName, Address, userData?.avatar, userData?.gender);
+    } catch (err) {
+      SendErrorTotheServer(err, 'joinRoom');
+    }
+  };
+  const CreateRoom = async (RoomInfo) => {
+    try {
+      HandleClearOldInstance()
+      const roomID = RoomInfo?.roomID.toString()
+      setStreamInfo(RoomInfo);
+      const Address = userAddress ? { country: userAddress?.country, city: userAddress?.city } : { country: 'India', city: 'Pune' }
+      socket.emit('joinRoom', true, roomID, userData?.userid, userData?.screenName, Address, userData?.avatar, userData?.gender);
+    } catch (err) {
+      SendErrorTotheServer(err, 'CreateRoom');
+    }
+  }
+
+
+  const startLocalStream = async () => {
+    try {
+      const stream = await mediaDevices.getUserMedia({
+        video: { width: 300, height: 320, facingMode: 'user' }, audio: !isMuted.muted,
+      });
+      localStreamRef.current = stream;
+      setLocalStream(stream);
+      setIsStreaming(true);
+      // ✅ Start InCallManager and route audio to speaker
+      if (!isMuted.muted) {
+        stream.getTracks().forEach(track => track.enabled = true); // 🔊 ensure unmuted
+        InCallManager.start({ media: 'video', auto: true }); // Start InCallManager
+        InCallManager.setForceSpeakerphoneOn(true); // Force speaker output
+      }
+    } catch (error) {
+      SendErrorTotheServer(error, 'startLocalStream');
+    }
+  };
+
+  const leaveRoom = () => {
+    try {
+      // Stop local stream if exists
+      socket.emit('leaveRoom', socket.id)
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach(track => track.stop());
+        // remote streams close 
+        Object.values(peersRef.current).forEach(peer => peer.close());
+        peersRef.current = {};
+        localStreamRef.current = null;
+        setLocalStream(null);
+        setRemoteStreams([]);
+      }
+      setRoomchat([])
+      setHasRequestedStream(false);
+      InCallManager.setForceSpeakerphoneOn(false);
+      InCallManager.stop();
+      if (streamInfo?.hostID === userData?.userid) {
+        socket.emit('Hostleft')
+        HandleSetLivestatus(streamInfo?.roomID);
+      }
+      setJoined(false);
+      setStreamupdated({ viewerCount: 0, LikeCount: 0 });
+      setStreamInfo(null);
+      setIsHost(false);
+      setIsInStreamRoom(false); // Reset isInStreamRoom
+      AsyncStorage.setItem('isInStreamRoom', JSON.stringify(false)); // Persist reset state
+    } catch (error) {
+      SendErrorTotheServer(error, 'leaveRoom');
+    }
+  }
+  const toggleMute = () => {
+    try {
+      if (localStreamRef.current) {
+        if (!isMuted.HostControl) {
+          localStreamRef.current.getAudioTracks().forEach(track => { track.enabled = !track.enabled });
+          // send mute/unmute action to host
+          socket.emit('IsMuted', !isMuted.muted)
+          setIsMuted({ HostControl: false, muted: !isMuted.muted });
+        } else {
+          Alert.alert('Host Control', 'You cannot unmute yourself as the host has muted you.');
+        }
+      }
+    } catch (error) {
+      SendErrorTotheServer(error, 'toggleMute');
+    }
+  }
+  const switchCamera = () => {
+    try {
+      if (localStreamRef.current) {
+        localStreamRef.current.getVideoTracks().forEach(track => {
+          track._switchCamera();
+        });
+        setIsFrontCamera(!isFrontCamera);
+      }
+    } catch (error) {
+      SendErrorTotheServer(error, 'switchCamera');
+    }
+  };
+  const HandleChatmessages = (msg) => {
+    try {
+      const maxLength = 40;
+      let formatted = "";
+
+      while (msg.length > 0) {
+        let chunk = msg.slice(0, maxLength);
+
+        // If word is cut in the middle, break at last space
+        if (msg.length > maxLength && msg[maxLength] !== " ") {
+          const lastSpace = chunk.lastIndexOf(" ");
+          if (lastSpace !== -1) {
+            chunk = chunk.slice(0, lastSpace);
+          }
+        }
+
+        formatted += chunk.trim() + "\n";
+        msg = msg.slice(chunk.length).trim();
+      }
+
+      const newMessage = {
+        userName: userData?.screenName,
+        message: formatted.trim(),
+        id: userData.userid,
+        timestamp: new Date().toLocaleTimeString(),
+        userProfile: userData?.avatar,
+        Gender: userData?.gender
+      };
+      console.log(newMessage);
+
+      socket.emit('send-message', newMessage);
+
+    } catch (error) {
+      SendErrorTotheServer(error, 'HandleChatmessages');
+    }
+  };
+
+  const HandleSetLivestatus = async (roomID) => {
+    try {
+      const response = await Apiclient.get(`/rooms/updaterooms?roomID=${roomID}&isLive=0`);
+      if (response.status === 200) {
+        return;
+      } else {
+        Alert.alert('Error', 'Failed to update live status. Please try again later.');
+      }
+    } catch (error) {
+      SendErrorTotheServer(error, 'HandleSetLivestatus');
+    }
+  };
+
+  return (
+    <View style={[styles.SafeAreaView, themeStyles[theme].SafeAreaView, { paddingTop: insets.top }]}>
+      <LinearGradient
+        style={[styles.messageListGradientBox]}
+        colors={theme === 'dark' ? [themeColors.blackBgColor, themeColors.blackBgColor] : [themeColors.headerGradientTop, themeColors.headerGradientBottom]}
+        start={{ x: 0.5, y: 0 }}
+        end={{ x: 0.5, y: 1 }}>
+        <StatusBar
+          barStyle={theme === 'dark' ? 'light-content' : 'dark-content'}
+          backgroundColor={theme === 'dark' ? '#121212' : '#ffffff'}
+        />
+        <View style={[styles.container]}>
+          {connectingpanel && joined && (<DisconnectedPanel time={30} leaveRoom={leaveRoom} />)}
+          {isloading ? (<Loader currentStreamData={currentStreamData} />) : null}
+          {!joined ? (
+            <StreamList theme={theme} joinRoom={joinRoom} createRoom={CreateRoom} refreshlobby={refreshlobby} leaveroomrefresh={leaveroomrefresh} setCurrentStreamData={setCurrentStreamData} />
+          ) : (<StreamRoom
+            remoteStreams={remoteStreams}
+            localStream={localStream}
+            isStreaming={isStreaming}
+            requestStreamPermission={requestStreamPermission}
+            isFrontCamera={isFrontCamera}
+            Streamupdated={Streamupdated}
+            setStreamupdated={setStreamupdated}
+            toggleMute={toggleMute}
+            switchCamera={switchCamera}
+            leaveRoom={leaveRoom}
+            isMuted={isMuted}
+            isHost={isHost}
+            HandleChatmessages={HandleChatmessages}
+            roomchat={roomchat}
+            streamInfo={streamInfo}
+            streamrequestlist={streamrequestlist}
+            streamGuest={streamGuest}
+            hasRequestedStream={hasRequestedStream}
+            streamerList={streamerList}
+            isuserstreaming={isuserstreaming}
+            streammsg={streammsg}
+            isInStreamRoom={isInStreamRoom}
+            totalGiftValue={totalGiftValue}
+            connectingpanel={connectingpanel}
+          />)}
+        </View>
+      </LinearGradient>
+    </View>
+  );
+};
